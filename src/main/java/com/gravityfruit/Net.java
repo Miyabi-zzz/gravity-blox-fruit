@@ -11,7 +11,11 @@ public class Net {
     public static final int TAP = 0, HOLD = 1, RELEASE = 2;
     // Loại hiệu ứng
     public static final int HOLE = 0, RING = 1, SPHERE = 2, BEAM = 3, METEOR = 4, BOULDER = 5,
-            SCORCH = 6, NIGHT = 7, MOON = 8, FLASH = 9, SHAKE = 10, RIDE = 11, CUTSCENE = 12;
+            SCORCH = 6, NIGHT = 7, MOON = 8, FLASH = 9, SHAKE = 10, RIDE = 11, CUTSCENE = 12,
+            CUBE = 13, BURST = 14, SHOCK = 15, SHOT = 16, PORTAL = 17;
+    /** Thứ tự phải khớp với Draw.TEXTURES ở client. */
+    public static final String[] BLOCKS = {"dirt", "stone", "grass_block_side", "cobblestone", "oak_log",
+            "sand", "deepslate", "oak_leaves", "oak_planks"};
 
     public record Key(int key, int action) implements CustomPacketPayload {
         public static final Type<Key> TYPE = new Type<>(GravityMod.id("key"));

@@ -124,6 +124,66 @@ public class Skills {
         Fx.particles(l, ParticleTypes.LARGE_SMOKE, at, 30, radius / 3, 0.05);
         Fx.sound(l, at, SoundEvents.GENERIC_EXPLODE.value(), 3f, 0.7f);
         Fx.vfx(l, Net.SHAKE, at, 10, (float) Math.min(1.5, radius / 8));
+        Fx.vfx(l, Net.SHOCK, at, 12, (float) radius);
+        Fx.particles(l, ParticleTypes.END_ROD, at, 25, radius / 5, 0.3);
+    }
+
+    private static int keys = 1000;
+    /** Khóa âm: client thay hiệu ứng cũ cùng khóa, nhờ vậy vật di chuyển theo chuột không bị nhân đôi. */
+    static int newKey() { return -(++keys); }
+
+    /** Chọn texture cho khối bay dựa trên block thật. */
+    static int texture(BlockState state) {
+        String name = state.getBlock().getDescriptionId();
+        for (int i = Net.BLOCKS.length - 1; i >= 0; i--) if (name.endsWith("." + Net.BLOCKS[i])) return i;
+        if (name.contains("grass_block")) return 2;
+        if (name.contains("leaves")) return 7;
+        if (name.contains("log") || name.contains("wood")) return 4;
+        if (name.contains("planks")) return 8;
+        if (name.contains("sand") || name.contains("gravel")) return 5;
+        return name.contains("dirt") ? 0 : 1;
+    }
+
+    /** Thiên thạch rơi từ trời, đích đến đuổi theo tâm ngắm của người chơi. */
+    static void steeredMeteor(ServerPlayer p, Vec3 start, Vec3 first, int ticks, float size, float damage) {
+        ServerLevel l = p.level();
+        int key = newKey(), marker = newKey();
+        Vec3[] pos = { start };
+        Vec3[] target = { first };
+        Scheduler.add(age -> {
+            if (!p.isAlive()) return false;
+            if (age < ticks - 6) {   // 6 tick cuối khóa mục tiêu
+                Vec3 move = ground(p, aim(p, 60)).subtract(target[0]);
+                if (move.length() > 1.6) move = move.normalize().scale(1.6);
+                target[0] = target[0].add(move);
+            }
+            Vec3 next = pos[0].add(target[0].subtract(pos[0]).scale(1.0 / Math.max(1, ticks - age)));
+            Fx.vfx(l, Net.METEOR, pos[0], next, 3, size, key);
+            Fx.vfx(l, Net.RING, target[0], target[0], 3, size * 2, marker);
+            Fx.particles(l, ParticleTypes.CAMPFIRE_COSY_SMOKE, pos[0], 3, size * 0.5, 0.01);
+            Fx.particles(l, ParticleTypes.LAVA, pos[0], 3, size * 0.5, 0);
+            pos[0] = next;
+            if (age < ticks - 1) return true;
+            impact(p, target[0], size, damage, true);
+            return false;
+        });
+    }
+
+    static void impact(ServerPlayer p, Vec3 to, float size, float damage, boolean fire) {
+        ServerLevel l = p.level();
+        blast(p, to, size * 2.5 + 1.5, damage, 0.8);
+        Fx.particles(l, ParticleTypes.LAVA, to, 20, size, 0);
+        Fx.particles(l, ParticleTypes.FLAME, to, (int) (30 * size), size * 0.5, 0.2);
+        Fx.vfx(l, Net.SCORCH, to, 80, size * 2.2f);
+        RandomSource r = l.getRandom();
+        for (int i = 0; i < Math.min(24, (int) (size * 5) + 3); i++) {   // mảnh đá văng
+            Vec3 v = new Vec3(r.nextDouble() - 0.5, 0.35 + r.nextDouble() * 0.6, r.nextDouble() - 0.5);
+            Fx.vfx(l, Net.BURST, to.add(0, 0.5, 0), v, 30, 0.25f + size * 0.12f, r.nextInt(Net.BLOCKS.length));
+        }
+        if (fire) {
+            for (LivingEntity e : targets(p, to, size * 2.5 + 1.5)) e.igniteForSeconds(6);
+            placeFire(l, to, (int) size + 2);
+        }
     }
 
     /** Thiên thạch bay từ from tới to, chạm đích thì nổ. */
@@ -135,13 +195,7 @@ public class Skills {
             Fx.particles(l, ParticleTypes.FLAME, pos, 6, size * 0.4, 0.02);
             Fx.particles(l, ParticleTypes.CAMPFIRE_COSY_SMOKE, pos, 1, size * 0.3, 0.01);
             if (age < ticks) return true;
-            blast(p, to, size * 2.5 + 1.5, damage, 0.8);
-            Fx.particles(l, ParticleTypes.LAVA, to, 20, size, 0);
-            Fx.vfx(l, Net.SCORCH, to, 80, size * 2.2f);
-            if (fire) {
-                for (LivingEntity e : targets(p, to, size * 2.5 + 1.5)) e.igniteForSeconds(6);
-                placeFire(l, to, (int) size + 2);
-            }
+            impact(p, to, size, damage, fire);
             return false;
         });
     }
@@ -221,56 +275,35 @@ public class Skills {
     // ---------------- X: Orbital Chain ----------------
     private static void orbitalChain(ServerPlayer p, PlayerData d, boolean hold) {
         ServerLevel l = p.level();
-        Vec3 g = ground(p, aim(p, 35));
-        Vec3 hole = g.add(0, 6, 0);
+        int holeKey = newKey(), ringKey = newKey();
         d.channeling = true;
         Scheduler.add(age -> {
             // Bấm nhanh: xả 1.5 giây. Giữ: tối đa 10 giây, thả phím là tắt ngay.
             if (!p.isAlive() || age >= (hold ? 200 : 30) || (hold && !d.channeling)) return false;
-            Fx.vfx(l, Net.HOLE, hole, 2, 1.4f);
-            Fx.vfx(l, Net.RING, g, 2, 6);
-            if (age % (age < 90 ? 3 : 5) == 0) {
+            Vec3 look = p.getLookAngle();
+            Vec3 flat = new Vec3(look.x, 0, look.z).normalize();
+            Vec3 hole = p.getEyePosition().subtract(flat.scale(3)).add(0, 1.2, 0);   // sau lưng
+            Fx.vfx(l, Net.HOLE, hole, hole, 3, 1.1f, holeKey);
+            Fx.vfx(l, Net.PORTAL, hole, look, 3, 2.6f, ringKey);
+            if (age % (age < 90 ? 2 : 4) == 0) {
                 RandomSource r = l.getRandom();
-                BlockPos sample = l.getHeightmapPos(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES,
-                        BlockPos.containing(g.add(r.nextInt(17) - 8, 0, r.nextInt(17) - 8))).below();
-                BlockState state = l.getBlockState(sample);
-                FallingBlockEntity rock = state.isAir() || !state.getFluidState().isEmpty() || state.hasBlockEntity()
-                        ? null : fakeBlock(l, hole.add(r.nextDouble() * 4 - 2, 1, r.nextDouble() * 4 - 2), state);
-                List<LivingEntity> in = targets(p, g, 7);
-                Vec3 to = in.isEmpty() ? g : in.get(r.nextInt(in.size())).position();
-                if (rock != null) flyBlock(rock, to, 8);
-                Scheduler.later(5, () -> {
-                    Fx.vfx(l, Net.BEAM, hole, to, 4, 0.12f, -1);
-                    Fx.sound(l, to, SoundEvents.STONE_BREAK, 1.2f, 0.7f);
-                    for (LivingEntity e : targets(p, to, 2.5)) {
-                        hit(p, e, 1.8f);
+                BlockPos below = l.getHeightmapPos(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES,
+                        BlockPos.containing(p.position().add(r.nextInt(9) - 4, 0, r.nextInt(9) - 4))).below();
+                int tex = texture(l.getBlockState(below));
+                Vec3 side = new Vec3(-flat.z, 0, flat.x);
+                Vec3 from = hole.add(side.scale(r.nextDouble() * 5 - 2.5)).add(0, r.nextDouble() * 2.5 - 0.8, 0);
+                Vec3 to = aim(p, 35);
+                Fx.vfx(l, Net.SHOT, from, to, 8, 0.75f, tex);
+                Fx.sound(l, from, SoundEvents.STONE_BREAK, 1.2f, 0.7f);
+                Scheduler.later(7, () -> {
+                    Fx.particles(l, ParticleTypes.END_ROD, to, 8, 0.3, 0.15);
+                    Fx.particles(l, ParticleTypes.LARGE_SMOKE, to, 3, 0.4, 0.02);
+                    for (LivingEntity e : targets(p, to, 2.8)) {
+                        hit(p, e, 1.6f);
                         e.addEffect(new MobEffectInstance(MobEffects.SLOWNESS, 10, 6));
                     }
                 });
             }
-            return true;
-        });
-    }
-
-    /** Khối block bay chỉ để trình diễn: tạo từ block thật rồi trả block lại ngay. */
-    private static FallingBlockEntity fakeBlock(ServerLevel l, Vec3 at, BlockState state) {
-        BlockPos pos = BlockPos.containing(at);
-        if (!l.getBlockState(pos).isAir()) return null;
-        FallingBlockEntity e = FallingBlockEntity.fall(l, pos, state);
-        l.setBlockAndUpdate(pos, Blocks.AIR.defaultBlockState());
-        setupFlying(e);
-        return e;
-    }
-    private static void setupFlying(FallingBlockEntity e) {
-        e.setNoGravity(true);
-        e.noPhysics = true;   // không va chạm nên không bao giờ tự đặt lại thành block
-        e.dropItem = false;
-    }
-    private static void flyBlock(FallingBlockEntity e, Vec3 to, int ticks) {
-        Scheduler.add(age -> {
-            if (age >= ticks || e.isRemoved()) { e.discard(); return false; }
-            e.setDeltaMovement(to.subtract(e.position()).scale(1.0 / (ticks - age)));
-            e.hurtMarked = true;
             return true;
         });
     }
@@ -280,19 +313,23 @@ public class Skills {
         ServerLevel l = p.level();
         Vec3[] pos = { p.getEyePosition().add(p.getLookAngle().scale(3)) };
         Vec3[] dir = { p.getLookAngle() };
+        int key = newKey();
         Fx.sound(l, pos[0], SoundEvents.WARDEN_SONIC_CHARGE, 2f, 1f);
         Scheduler.add(age -> {
-            dir[0] = dir[0].scale(0.85).add(p.getLookAngle().scale(0.15)).normalize();
-            Vec3 next = pos[0].add(dir[0].scale(0.9));
+            // Đuổi theo điểm trên tâm ngắm, cách mắt bằng khoảng cách hiện tại + 6
+            double reach = p.getEyePosition().distanceTo(pos[0]) + 6;
+            Vec3 want = p.getEyePosition().add(p.getLookAngle().scale(reach)).subtract(pos[0]).normalize();
+            dir[0] = dir[0].scale(0.5).add(want.scale(0.5)).normalize();
+            Vec3 next = pos[0].add(dir[0].scale(0.85));
             boolean wall = l.clip(new ClipContext(pos[0], next, ClipContext.Block.COLLIDER,
                     ClipContext.Fluid.NONE, p)).getType() != HitResult.Type.MISS;
-            Fx.vfx(l, Net.HOLE, pos[0], next, 2, 2f, -1);
+            Fx.vfx(l, Net.HOLE, pos[0], next, 3, 2f, key);
             if (!wall) pos[0] = next;
             for (LivingEntity e : targets(p, pos[0], 5)) {
                 pull(e, pos[0], 1.1);
                 if (age % 5 == 0) hit(p, e, 2);
             }
-            if (!wall && age < 40 && p.isAlive()) return true;
+            if (!wall && age < 60 && p.isAlive()) return true;
             blast(p, pos[0], 9, 16, 1.6);
             Fx.vfx(l, Net.SPHERE, pos[0], 14, 9);
             Fx.vfx(l, Net.RING, ground(p, pos[0]), 18, 11);
@@ -301,64 +338,60 @@ public class Skills {
     }
 
     // ---------------- C giữ: Nhà Tù Trọng Lực ----------------
+    private static final int SPHERE_BLOCKS = 220;
+
     private static void prisonHold(ServerPlayer p) {
         ServerLevel l = p.level();
         Vec3 base = p.position();
         Vec3 core = base.add(0, 22, 0);
-        List<FallingBlockEntity> debris = new ArrayList<>();
-        int[] absorbed = {0};
-        Fx.vfx(l, Net.HOLE, base.add(0, 2, 0), core, 24, 1.2f, -1);                 // pha 1: 1.2s
+        int[] count = {0};
+        int ringKey = newKey();
+        Fx.vfx(l, Net.HOLE, base.add(0, 2, 0), core, 24, 1.2f, -1);                 // pha 1
         Fx.sound(l, base, SoundEvents.END_PORTAL_SPAWN, 2f, 0.6f);
         Scheduler.add(age -> {
-            if (!p.isAlive()) { debris.forEach(FallingBlockEntity::discard); return false; }
+            if (!p.isAlive()) return false;
             if (age < 24) return true;
-            if (age < 90) {                                                         // pha 2: hút
-                if (age == 24) Fx.vfx(l, Net.HOLE, core, 66, 5);
+            if (age % 2 == 0) Fx.vfx(l, Net.PORTAL, core, new Vec3(base.x - core.x, -8, base.z - core.z).normalize(), 3, 9f, ringKey);
+            if (age < 100) {                                                        // pha 2: hút và ghép
+                if (age == 24) Fx.vfx(l, Net.HOLE, core, 24, 3.5f);
                 for (LivingEntity e : targets(p, base.add(0, 11, 0), 26)) {
-                    pull(e, core.subtract(0, 4, 0), 0.9);
+                    pull(e, core.subtract(0, 7, 0), 0.9);
                     e.fallDistance = 0;
                     if (age % 10 == 0) hit(p, e, 1.5f);
                 }
                 RandomSource r = l.getRandom();
-                for (int i = 0; i < 6 && absorbed[0] + debris.size() < 320 && debris.size() < 150; i++) {
-                    BlockPos column = BlockPos.containing(base.add(r.nextInt(49) - 24, 0, r.nextInt(49) - 24));
+                for (int tries = 0, got = 0; age < 70 && tries < 20 && got < 5 && count[0] < SPHERE_BLOCKS; tries++) {
+                    BlockPos column = BlockPos.containing(base.add(r.nextInt(45) - 22, 0, r.nextInt(45) - 22));
                     BlockPos pos = l.getHeightmapPos(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, column).below();
                     BlockState state = l.getBlockState(pos);
                     if (state.isAir() || !state.getFluidState().isEmpty() || state.hasBlockEntity()
                             || state.getDestroySpeed(l, pos) < 0 || state.is(Blocks.OBSIDIAN)
                             || state.is(Blocks.CRYING_OBSIDIAN) || Math.abs(pos.getY() - base.y) > 20) continue;
-                    FallingBlockEntity e;
-                    if (GravityMod.realBlocks) { e = FallingBlockEntity.fall(l, pos, state); setupFlying(e); }
-                    else e = fakeBlock(l, Vec3.atBottomCenterOf(pos.above()), state);
-                    if (e != null) debris.add(e);
+                    // Khối tồn tại tới lúc nổ (tick 100); client tự bay vào đúng ô trên quả cầu
+                    Fx.vfx(l, Net.CUBE, Vec3.atCenterOf(pos), core, 100 - age, 1.6f, count[0] * 64 + texture(state));
+                    if (GravityMod.realBlocks) l.setBlockAndUpdate(pos, Blocks.AIR.defaultBlockState());
+                    count[0]++;
+                    got++;
                 }
-                for (FallingBlockEntity e : new ArrayList<>(debris)) {              // bay xoắn ốc
-                    Vec3 to = core.subtract(e.position());
-                    if (to.length() < 5 || e.isRemoved()) { e.discard(); debris.remove(e); absorbed[0]++; continue; }
-                    Vec3 n = to.normalize();
-                    e.setDeltaMovement(n.scale(0.8).add(-n.z * 0.45, 0.1, n.x * 0.45));
-                    e.hurtMarked = true;
-                }
-                // quả cầu đá lớn dần tới đường kính ~14
-                if (age % 3 == 0) Fx.vfx(l, Net.BOULDER, core, core, 4, 1.5f + 5.5f * (age - 24) / 66f, 0);
+                if (age == 82) Fx.sound(l, core, SoundEvents.LIGHTNING_BOLT_THUNDER, 3f, 0.5f);
                 return true;
             }
-            if (age == 90) {                                                        // pha 3: nứt dung nham
-                debris.forEach(FallingBlockEntity::discard);
-                Fx.vfx(l, Net.BOULDER, core, core, 12, 7, 1);
-                Fx.sound(l, core, SoundEvents.LIGHTNING_BOLT_THUNDER, 3f, 0.5f);
-            }
-            for (LivingEntity e : targets(p, core, 10)) pull(e, core, 0.6);
-            if (age < 102) return true;
-            blast(p, core, 14, 34, 2.0);
+            blast(p, core, 14, 34, 2.0);                                            // pha 3: nổ
             Fx.particles(l, ParticleTypes.LAVA, core, 80, 5, 0);
             Fx.particles(l, ParticleTypes.FLAME, core, 300, 5, 0.6);
+            Fx.vfx(l, Net.FLASH, core, 8, 1);
             Fx.vfx(l, Net.SHAKE, core, 30, 2);
+            Fx.vfx(l, Net.SHOCK, core, 30, 26);
             RandomSource r = l.getRandom();
+            for (int i = 0; i < 110; i++) {
+                Vec3 v = new Vec3(r.nextGaussian(), r.nextGaussian() * 0.7 + 0.5, r.nextGaussian()).normalize()
+                        .scale(0.6 + r.nextDouble());
+                Fx.vfx(l, Net.BURST, core, v, 60, 0.9f, r.nextInt(Net.BLOCKS.length));
+            }
             for (int i = 0; i < 42; i++) {
                 double a = r.nextDouble() * Math.PI * 2, dist = 6 + r.nextDouble() * 24;
                 Vec3 to = ground(p, core.add(Math.cos(a) * dist, 0, Math.sin(a) * dist));
-                meteor(p, core, to, 14 + r.nextInt(30), 0.6f + r.nextFloat() * 0.8f, 7, true);
+                meteor(p, core, to, 18 + r.nextInt(30), 0.6f + r.nextFloat() * 0.8f, 7, true);
             }
             return false;
         });
@@ -371,7 +404,7 @@ public class Skills {
         Fx.vfx(l, Net.HOLE, g.add(0, 0.5, 0), 20, 1.5f);
         Fx.vfx(l, Net.RING, g, 40, 7);
         Fx.vfx(l, Net.BEAM, g, g.add(0, 40, 0), 20, 0.8f, -1);
-        Scheduler.later(20, () -> meteor(p, g.add(-12, 55, -6), g, 20, 4f, 26, true));
+        Scheduler.later(12, () -> steeredMeteor(p, g.add(-12, 55, -6), g, 50, 4f, 26));
     }
 
     // ---------------- V giữ: Celestial Cataclysm ----------------
@@ -407,7 +440,7 @@ public class Skills {
                 Vec3 g = ground(p, c.add(Math.cos(a) * dist, 8, Math.sin(a) * dist));
                 meteor(p, g.add(-15, 50, -8), g, 16, 1f + r.nextFloat() * 1.5f, 9, true);
             }
-            if (age == 130) meteor(p, c.add(-25, 80, -12), ground(p, c.add(p.getLookAngle().multiply(8, 0, 8))), 34, 8f, 40, true);
+            if (age == 112) steeredMeteor(p, c.add(-25, 80, -12), ground(p, aim(p, 60)), 52, 8f, 40);
             if (age < 164) return true;
             Fx.vfx(l, Net.FLASH, c, 12, 1);
             Fx.vfx(l, Net.SHAKE, c, 40, 2.5f);

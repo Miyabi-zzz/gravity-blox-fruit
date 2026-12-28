@@ -1,6 +1,6 @@
 package com.gravityfruit.client;
 
-import com.gravityfruit.GravityMod;
+import com.gravityfruit.Net;
 import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.blaze3d.vertex.VertexConsumer;
 import net.fabricmc.fabric.api.client.rendering.v1.world.WorldRenderContext;
@@ -10,9 +10,6 @@ import net.minecraft.client.renderer.texture.OverlayTexture;
 import net.minecraft.core.BlockPos;
 import net.minecraft.resources.Identifier;
 import net.minecraft.world.phys.Vec3;
-import java.io.BufferedReader;
-import java.io.InputStreamReader;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -95,6 +92,8 @@ class Draw {
         sphere(c, size, 0xF2050008, false);
         sphere(c, size * 1.25f, 0x557B2CBF, true);
         sphere(c, size * 1.55f, 0x22C77DFF, true);
+        glow(c, size * 3.2f, 0x9D4EDD);
+        facingRing(c, size * 1.9f, size * 0.07f, 0xCCFFFFFF);
         // sao 4 cánh luôn quay mặt về camera, vẽ trước mặt lõi
         Vec3 toCam = cam.subtract(c).normalize();
         Vec3 right = toCam.cross(new Vec3(0, 1, 0)).normalize(), up = right.cross(toCam);
@@ -107,60 +106,157 @@ class Draw {
         for (int i = 0; i < 3; i++) ring(c.add(0, (i - 1) * size * 0.25, 0), size * (1.6f + i * 0.3f), size * 0.08f, 0xAA9D4EDD, time * (0.15f + i * 0.07f));
         for (int i = 0; i < 4; i++) spiral(c, size * 2.6f, time * 0.25f + i * 1.57f, 0xCC3C096C);
         for (int i = 0; i < 6; i++)
-            meteor(polar(c, size * 2.2, time * 0.12 + i, Math.sin(time * 0.1 + i * 2) * size), size * 0.18f, time + i, "purple", false);
+            cube(i % 4, polar(c, size * 2.4, time * 0.12 + i, Math.sin(time * 0.1 + i * 2) * size), size * 0.35f, time * 0.2f + i, 255);
     }
 
-    // ---------- thiên thạch từ model OBJ ----------
-    private record Vert(float x, float y, float z, float u, float v) { }
-    private static final Map<String, List<Vert[]>> MODELS = new HashMap<>();
+    // ---------- khối lập phương dùng texture block của Minecraft ----------
+    /** 0..8 khớp với Net.BLOCKS; phần sau dành cho thiên thạch. */
+    private static final String[] TEXTURES = {"dirt", "stone", "grass_block_side", "cobblestone", "oak_log",
+            "sand", "deepslate", "oak_leaves", "oak_planks",
+            "blackstone", "cobbled_deepslate", "basalt_side", "shroomlight", "crying_obsidian"};
 
-    private static List<Vert[]> model(String name) {
-        return MODELS.computeIfAbsent(name, n -> {
-            List<float[]> pos = new ArrayList<>(), uv = new ArrayList<>();
-            List<Vert[]> tris = new ArrayList<>();
-            try (var in = new BufferedReader(new InputStreamReader(
-                    Draw.class.getResourceAsStream("/assets/gravity/models/" + n + ".obj"), StandardCharsets.UTF_8))) {
-                for (String line; (line = in.readLine()) != null; ) {
-                    String[] p = line.split(" ");
-                    if (p[0].equals("v")) pos.add(new float[]{Float.parseFloat(p[1]), Float.parseFloat(p[2]), Float.parseFloat(p[3])});
-                    else if (p[0].equals("vt")) uv.add(new float[]{Float.parseFloat(p[1]), Float.parseFloat(p[2])});
-                    else if (p[0].equals("f")) {
-                        Vert[] tri = new Vert[3];
-                        for (int i = 0; i < 3; i++) {
-                            String[] ids = p[i + 1].split("/");
-                            float[] a = pos.get(Integer.parseInt(ids[0]) - 1), b = uv.get(Integer.parseInt(ids[1]) - 1);
-                            tri[i] = new Vert(a[0], a[1], a[2], b[0], 1 - b[1]);
-                        }
-                        tris.add(tri);
+    private record Cube(Vec3 center, float size, float angle, float tilt, int light) { }
+    private final Map<Integer, List<Cube>> cubes = new HashMap<>();
+
+    /** Gom theo texture rồi vẽ một lượt ở flushCubes() để đỡ lag. */
+    void cube(int texture, Vec3 center, float size, float angle, int light) {
+        cubes.computeIfAbsent(texture, k -> new ArrayList<>()).add(new Cube(center, size, angle, angle * 0.6f, light));
+    }
+    private void block(int texture, Vec3 center, float size, float angle, float tilt) {
+        cubes.computeIfAbsent(texture, k -> new ArrayList<>()).add(new Cube(center, size, angle, tilt, 255));
+    }
+
+    // 6 mặt: pháp tuyến, trục ngang, trục dọc
+    private static final float[][][] FACES = {
+            {{0, 1, 0}, {1, 0, 0}, {0, 0, -1}}, {{0, -1, 0}, {1, 0, 0}, {0, 0, 1}},
+            {{0, 0, 1}, {1, 0, 0}, {0, 1, 0}}, {{0, 0, -1}, {-1, 0, 0}, {0, 1, 0}},
+            {{1, 0, 0}, {0, 0, -1}, {0, 1, 0}}, {{-1, 0, 0}, {0, 0, 1}, {0, 1, 0}}};
+    private static final float[][] CORNERS = {{-1, -1, 0, 1}, {1, -1, 1, 1}, {1, 1, 1, 0}, {-1, 1, 0, 0}};
+
+    void flushCubes() {
+        PoseStack.Pose pose = context.matrices().last();
+        cubes.forEach((texture, list) -> {
+            Identifier id = Identifier.withDefaultNamespace("textures/block/" + TEXTURES[texture] + ".png");
+            VertexConsumer vc = context.consumers().getBuffer(RenderTypes.entitySolid(id));
+            boolean leaves = texture == 7;
+            for (Cube c : list) {
+                float cos = (float) Math.cos(c.angle), sin = (float) Math.sin(c.angle);
+                float ct = (float) Math.cos(c.tilt), st = (float) Math.sin(c.tilt), h = c.size / 2;
+                for (float[][] f : FACES) {
+                    float[] n = turn(f[0][0], f[0][1], f[0][2], cos, sin, ct, st);
+                    for (float[] k : CORNERS) {
+                        float[] p = turn(f[0][0] + f[1][0] * k[0] + f[2][0] * k[1], f[0][1] + f[1][1] * k[0] + f[2][1] * k[1],
+                                f[0][2] + f[1][2] * k[0] + f[2][2] * k[1], cos, sin, ct, st);
+                        vc.addVertex(pose, (float) (c.center.x - cam.x) + p[0] * h, (float) (c.center.y - cam.y) + p[1] * h,
+                                        (float) (c.center.z - cam.z) + p[2] * h)
+                          .setColor(leaves ? 90 : 255, leaves ? 170 : 255, leaves ? 60 : 255, 255).setUv(k[2], k[3])
+                          .setOverlay(OverlayTexture.NO_OVERLAY).setLight(c.light > 200 ? 0xF000F0 : 0xA000A0)
+                          .setNormal(pose, n[0], n[1], n[2]);
                     }
                 }
-            } catch (Exception ex) {
-                throw new IllegalStateException("Không đọc được model " + n, ex);
             }
-            return tris;
         });
+        cubes.clear();
+    }
+    private static float[] turn(float x, float y, float z, float cos, float sin, float ct, float st) {
+        float y2 = y * ct - z * st, z2 = y * st + z * ct;   // nghiêng quanh X rồi xoay quanh Y
+        return new float[]{x * cos + z2 * sin, y2, z2 * cos - x * sin};
     }
 
-    private static final Identifier ROCK = GravityMod.id("textures/entity/meteorite.png");
-
-    void meteor(Vec3 c, float radius, float spin, String glow, boolean detailed) {
-        List<Vert[]> tris = model(detailed ? "meteorite_high" : "meteorite_low");
-        mesh(context.consumers().getBuffer(RenderTypes.entitySolid(ROCK)), tris, c, radius, spin * 0.1f);
-        Identifier g = GravityMod.id("textures/entity/meteorite_glow_" + glow + ".png");
-        mesh(context.consumers().getBuffer(RenderTypes.eyes(g)), tris, c, radius * 1.002f, spin * 0.1f);
-    }
-    private void mesh(VertexConsumer vc, List<Vert[]> tris, Vec3 c, float radius, float angle) {
-        PoseStack.Pose pose = context.matrices().last();
+    /** Thiên thạch = cụm khối đá sần sùi, xen khối phát sáng. riding = bản khe tím. */
+    void meteor(Vec3 c, float radius, float spin, boolean riding) {
+        int n = radius < 1.5f ? 1 : radius < 5 ? 2 : 4;
+        float step = radius / (n + 0.5f), angle = spin * 0.08f;
         float cos = (float) Math.cos(angle), sin = (float) Math.sin(angle);
-        float ox = (float) (c.x - cam.x), oy = (float) (c.y - cam.y), oz = (float) (c.z - cam.z);
-        for (Vert[] t : tris) {
-            for (int i = 0; i < 4; i++) {          // lớp vẽ dạng QUADS: lặp đỉnh cuối
-                Vert v = t[Math.min(i, 2)];
-                float x = v.x * cos + v.z * sin, z = v.z * cos - v.x * sin;
-                vc.addVertex(pose, ox + x * radius, oy + v.y * radius, oz + z * radius)
-                  .setColor(255, 255, 255, 255).setUv(v.u, v.v).setOverlay(OverlayTexture.NO_OVERLAY)
-                  .setLight(0xF000F0).setNormal(pose, x, v.y, z);
+        for (int x = -n; x <= n; x++) for (int y = -n; y <= n; y++) for (int z = -n; z <= n; z++) {
+            int hash = Math.floorMod(x * 73 + y * 179 + z * 283, 97);
+            double dist = Math.sqrt(x * x + y * y + z * z), edge = n + 0.2 + (hash % 5) * 0.12;
+            if (dist > edge || dist < n - 1.1) continue;                 // chỉ vẽ lớp vỏ
+            boolean hot = hash % 5 == 0;
+            int texture = hot ? (riding ? 13 : 12) : 9 + hash % 3;
+            Vec3 at = c.add((x * cos + z * sin) * step, y * step, (z * cos - x * sin) * step);
+            block(texture, at, step * (1.05f + (hash % 4) * 0.08f), angle, 0);
+        }
+        glow(c, radius * 2.1f, riding ? 0x8A2BE2 : 0xFF6A10);
+    }
+
+    /** Một khối của Nhà Tù: bay xoắn ốc từ mặt đất vào đúng ô trên mặt quả cầu. */
+    void assembling(Net.Vfx v, float age, float time) {
+        int slot = v.entity() / 64, texture = v.entity() % 64, total = 220;
+        double y = 1 - 2 * (slot * 97 % total + 0.5) / total, r = Math.sqrt(1 - y * y);
+        double a = slot * 97 % total * 2.39996 + time * 0.025;
+        float left = v.duration() - age;
+        double shake = left < 18 ? (18 - left) * 0.025 : 0;
+        Vec3 core = v.to();
+        Vec3 home = core.add(Math.cos(a) * r * 6 + Math.sin(time * 3 + slot) * shake, y * 6 + Math.cos(time * 4 + slot) * shake,
+                Math.sin(a) * r * 6);
+        float k = Math.min(1, age / 30f), ease = k * k * (3 - 2 * k);
+        Vec3 at = v.from().lerp(home, ease);
+        double swirl = Math.sin(k * Math.PI) * 4;
+        at = at.add(Math.cos(slot + k * 6) * swirl, 0, Math.sin(slot + k * 6) * swirl);
+        block(texture, at, v.size() * (0.6f + 0.4f * ease), (1 - ease) * age * 0.2f + time * 0.025f, (1 - ease) * age * 0.13f);
+        if (slot % 9 == 0) spark(at.add(0, 1, 0), 0.25f, 0xFFFFFFFF);
+        if (slot == 0) {                       // hiệu ứng chung của quả cầu
+            glow(core, 12, left < 18 ? 0xFF7A20 : 0x7B2CBF);
+            facingRing(core, 11, 0.55f, 0xCCFFFFFF);
+            facingRing(core, 15.5f, 0.8f, 0x99DCEBFF);
+            if (left < 18) for (int i = 0; i < 14; i++) {
+                Vec3 dir = new Vec3(Math.sin(i * 2.4), Math.cos(i * 1.7), Math.sin(i * 3.9)).normalize();
+                beam(core, core.add(dir.scale(7 + (18 - left) * 0.3)), 0.6f, 0xCCFF7A00);
             }
+        }
+    }
+
+    // ---------- hiệu ứng ánh sáng ----------
+    private Vec3[] facing(Vec3 c) {
+        Vec3 to = cam.subtract(c).normalize();
+        Vec3 right = to.cross(Math.abs(to.y) > 0.98 ? new Vec3(1, 0, 0) : new Vec3(0, 1, 0)).normalize();
+        return new Vec3[]{right, right.cross(to)};
+    }
+    /** Quầng sáng mềm: đậm ở tâm, mờ dần ra rìa. */
+    void glow(Vec3 c, float radius, int rgb) {
+        if (radius <= 0) return;
+        Vec3[] axis = facing(c);
+        VertexConsumer vc = context.consumers().getBuffer(RenderTypes.lightning());
+        PoseStack.Pose pose = context.matrices().last();
+        for (int i = 0; i < 20; i++) {
+            double a = Math.PI * 2 * i / 20, b = a + Math.PI / 10;
+            Vec3 p = c.add(axis[0].scale(Math.cos(a) * radius)).add(axis[1].scale(Math.sin(a) * radius));
+            Vec3 q = c.add(axis[0].scale(Math.cos(b) * radius)).add(axis[1].scale(Math.sin(b) * radius));
+            int in = 0x70000000 | rgb;
+            vertex(vc, pose, c, in); vertex(vc, pose, p, rgb); vertex(vc, pose, q, rgb); vertex(vc, pose, c, in);
+            vertex(vc, pose, c, in); vertex(vc, pose, q, rgb); vertex(vc, pose, p, rgb); vertex(vc, pose, c, in);
+        }
+    }
+    private void band(Vec3 c, Vec3 u, Vec3 w, float r, float width, int argb) {
+        for (int i = 0; i < 48; i++) {
+            double a = Math.PI * 2 * i / 48, b = a + Math.PI / 24;
+            Vec3 o = u.scale(Math.cos(a)).add(w.scale(Math.sin(a))), o2 = u.scale(Math.cos(b)).add(w.scale(Math.sin(b)));
+            quad(c.add(o.scale(r)), c.add(o2.scale(r)), c.add(o2.scale(r + width)), c.add(o.scale(r + width)), argb, true);
+        }
+    }
+    void facingRing(Vec3 c, float r, float width, int argb) {
+        Vec3[] axis = facing(c);
+        band(c, axis[0], axis[1], r, width, argb);
+    }
+    /** Cổng vòng tròn vuông góc với hướng normal. */
+    void portal(Vec3 c, Vec3 normal, float r, float time) {
+        Vec3 n = normal.normalize();
+        Vec3 u = n.cross(Math.abs(n.y) > 0.98 ? new Vec3(1, 0, 0) : new Vec3(0, 1, 0)).normalize(), w = n.cross(u);
+        band(c, u, w, r, r * 0.09f, 0xCCFFD6F5);
+        band(c, u, w, r * 0.75f, r * 0.04f, 0xAAE070FF);
+        for (int i = 0; i < 8; i++) {
+            double a = time * 0.12 + i * Math.PI / 4;
+            spark(c.add(u.scale(Math.cos(a) * r * 1.1)).add(w.scale(Math.sin(a) * r * 1.1)), r * 0.08f, 0xFFFF6AE0);
+        }
+    }
+    /** Tia lấp lánh hình chữ X. */
+    void spark(Vec3 c, float size, int argb) {
+        Vec3[] axis = facing(c);
+        for (int s = -1; s <= 1; s += 2) {
+            Vec3 d = axis[0].add(axis[1].scale(s)).scale(size);
+            Vec3 side = axis[0].scale(-s).add(axis[1]).scale(size * 0.18);
+            quad(c.add(d), c.add(side), c.subtract(d), c.subtract(side), argb, true);
         }
     }
 
@@ -196,14 +292,14 @@ class Draw {
     void moon(Vec3 c, float age) {
         if (age < 36) return;
         if (age < 76) {
-            meteor(c, 16, age * 0.1f, "purple", true);
+            meteor(c, 16, age * 0.5f, true);
             for (int i = 0; i < 4; i++) ring(c.add(0, (i - 1.5) * 6, 0), 17, 0.8f, 0xCCC77DFF, age * 0.1f * (i + 1));
         } else {
             float k = age - 76;
             if (k < 14) sphere(c, 10 + k * 2, 0x66FF9ECF, true);
             for (int i = 0; i < 18; i++) {
                 double a = i * 2.4, lat = Math.sin(i * 1.7);
-                meteor(onSphere(c, 4 + k * 0.9, lat, a), 4, age + i, "lava", false);
+                meteor(onSphere(c, 4 + k * 0.9, lat, a), 4, age + i, false);
             }
         }
     }
